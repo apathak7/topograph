@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - crusoe-topo
+      - image-workflow
 
 env:
   REGISTRY: ghcr.io
