@@ -4,10 +4,60 @@ The Crusoe provider enables SLURM topology-aware scheduling for Crusoe Cloud clu
 
 ## Architecture
 
-Crusoe uses a 2-tier topology:
+Crusoe uses a **3-tier topology**:
 
-- **Tier 1 (Partition)**: IB partition boundary (`crusoe.ai/ib.partition.id`) - jobs cannot cross partitions
-- **Tier 2 (Pod)**: Leaf switch grouping (`crusoe.ai/pod.id`) - better performance within same pod
+| Tier | Field | Label | Description |
+|------|-------|-------|-------------|
+| L1 (Datacenter) | `DatacenterID` | `crusoe.ai/ib.partition.networkId` | Network/Fabric grouping |
+| L2 (Spine) | `SpineID` | `crusoe.ai/ib.partition.id` | IB partition boundary |
+| L2 (display) | - | `crusoe.ai/ib.partition.name` | Human-readable partition name (optional) |
+| L3 (Block) | `BlockID` | `crusoe.ai/pod.id` | Leaf switch grouping |
+
+### Topology Tree Structure
+
+```
+topology/tree (Ethernet Network - ALL nodes can communicate)
+════════════════════════════════════════════════════════════
+
+root
+├── network-1                              ← GPU nodes (have IB labels)
+│   ├── partition-ibp-1
+│   │   ├── pod-1 → [gpu-1, gpu-2, gpu-3, gpu-4]
+│   │   └── pod-2 → [gpu-5, gpu-6, gpu-7, gpu-8]
+│   └── partition-ibp-2
+│       ├── pod-3 → [gpu-9, gpu-10]
+│       └── pod-4 → [gpu-11, gpu-12]
+│
+└── cpu-network                            ← CPU nodes (fallback - no IB labels)
+    └── cpu-partition
+        └── cpu-pod → [cpu-1, cpu-2, cpu-3, cpu-4]
+```
+
+### CPU Node Handling
+
+Nodes without IB labels (CPU-only nodes) are automatically placed in a fallback partition:
+
+```go
+// k8s.go
+const (
+    DefaultCPUNetwork   = "cpu-network"
+    DefaultCPUPartition = "cpu-partition"
+    DefaultCPUPod       = "cpu-pod"
+)
+```
+
+This ensures CPU nodes are visible to SLURM scheduling while being grouped separately from GPU nodes.
+
+### AcceleratorID (topology/block)
+
+GPU nodes have `AcceleratorID` set to the IB partition ID, enabling SLURM to group GPUs by high-speed interconnect domain:
+
+```go
+// instance_topology.go
+AcceleratorID: partitionID,  // IB partition = high-speed domain
+```
+
+CPU nodes have empty `AcceleratorID` since they don't have InfiniBand hardware.
 
 ## How It Works
 
@@ -22,7 +72,9 @@ flowchart LR
 
 1. **Node Observer** watches for SLURM worker pod changes (add/remove)
 2. **Topograph** receives trigger, queries K8s nodes via the **Crusoe Provider**
-3. **Crusoe Provider** reads `crusoe.ai/ib.partition.id` and `crusoe.ai/pod.id` labels from nodes
+3. **Crusoe Provider** reads topology labels from nodes:
+   - GPU nodes: `crusoe.ai/ib.partition.networkId`, `crusoe.ai/ib.partition.id`, `crusoe.ai/pod.id`
+   - CPU nodes: No labels → falls back to `cpu-network/cpu-partition/cpu-pod`
 4. **Topograph** generates SLURM topology config and writes to `slurm-topology` ConfigMap
 5. **SLURM Workers** mount the ConfigMap as `/etc/slurm/topology.conf`
 
@@ -122,19 +174,54 @@ kubectl get configmap slurm-topology -n slurm -o yaml
 |-----------|------|-------------|
 | `nodeSelector` | `map[string]string` | Optional: Filter nodes by labels |
 
-### Required Node Labels
+### Required Node Labels (GPU Nodes)
 
 | Label | Description |
 |-------|-------------|
+| `crusoe.ai/ib.partition.networkId` | Network/Fabric UUID |
 | `crusoe.ai/ib.partition.id` | IB partition UUID |
 | `crusoe.ai/pod.id` | Pod (leaf switch) UUID |
 
+**Note**: CPU nodes work without any labels - they are automatically assigned to the fallback partition.
+
 ## Output Format
 
+Example SLURM topology.conf output (GPU only):
+
 ```
-SwitchName=partition-1 Switches=pod-abc123,pod-def456
-SwitchName=pod-abc123 Nodes=node-1,node-2,node-3,node-4
-SwitchName=pod-def456 Nodes=node-5,node-6,node-7,node-8
+# network-network-=network-1
+SwitchName=network-network- Switches=partition-ibp-[1-2]
+# partition-ibp-1=ibp-1
+SwitchName=partition-ibp-1 Switches=pod-pod-[1-2]
+# partition-ibp-2=ibp-2
+SwitchName=partition-ibp-2 Switches=pod-pod-[3-4]
+# pod-pod-1=pod-1
+SwitchName=pod-pod-1 Nodes=vm-[11-14]
+# pod-pod-2=pod-2
+SwitchName=pod-pod-2 Nodes=vm-[21-24]
+# pod-pod-3=pod-3
+SwitchName=pod-pod-3 Nodes=vm-[31-34]
+# pod-pod-4=pod-4
+SwitchName=pod-pod-4 Nodes=vm-[41-44]
+```
+
+Mixed GPU + CPU output:
+
+```
+# network-cpu-netw=cpu-network
+SwitchName=network-cpu-netw Switches=partition-cpu-part
+# network-network-=network-1
+SwitchName=network-network- Switches=partition-ibp-1
+# partition-cpu-part=cpu-partition
+SwitchName=partition-cpu-part Switches=pod-cpu-pod
+# partition-ibp-1=ibp-1
+SwitchName=partition-ibp-1 Switches=pod-pod-[1-2]
+# pod-cpu-pod=cpu-pod
+SwitchName=pod-cpu-pod Nodes=cpu-[01-02]
+# pod-pod-1=pod-1
+SwitchName=pod-pod-1 Nodes=vm-[11-12]
+# pod-pod-2=pod-2
+SwitchName=pod-pod-2 Nodes=vm-21
 ```
 
 ## Troubleshooting
@@ -146,6 +233,24 @@ Error:
 /usr/local/go/pkg/tool/linux_amd64/compile: signal: segmentation fault (core dumped)
 ```
 
-Add the platfrom to Dockerfile:
+Add the platform to Dockerfile:
 
 `FROM --platform=linux/arm64 golang:1.24.7 AS builder`
+
+### CPU nodes not appearing in topology
+
+Verify that:
+1. CPU nodes are being returned by the Kubernetes API
+2. The node selector (if configured) includes CPU nodes
+3. Check topograph logs for "using CPU defaults" messages
+
+### GPU nodes missing from topology
+
+Verify that GPU nodes have all 3 required labels:
+```bash
+kubectl get nodes -o custom-columns=\
+NAME:.metadata.name,\
+NETWORK:.metadata.labels.'crusoe\.ai/ib\.partition\.networkId',\
+PARTITION:.metadata.labels.'crusoe\.ai/ib\.partition\.id',\
+POD:.metadata.labels.'crusoe\.ai/pod\.id'
+```

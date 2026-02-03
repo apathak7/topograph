@@ -97,24 +97,36 @@ func shouldSkipNode(nodeName string, requestedIDs map[string]struct{}) bool {
 }
 
 // buildInstanceTopology constructs topology object from node labels.
-// Nodes without IB labels are assigned to a default CPU partition.
+// Uses 3-tier hierarchy: Network (L1) -> Partition (L2) -> Pod (L3)
+// Nodes without IB labels are assigned to default CPU partition.
 func buildInstanceTopology(node corev1.Node) *topology.InstanceTopology {
-	partition, podID, err := extractTopologyLabels(node.Labels)
-	if err != nil {
-		// Fallback: nodes without IB labels go to CPU partition
-		klog.V(4).Infof("Node %q missing IB labels, using CPU partition", node.Name)
-		partition = DefaultCPUPartition
-		podID = DefaultCPUPod
+	hasTopology, labels := extractTopologyLabels(node.Labels)
+
+	// CPU nodes: no IB labels, use defaults
+	if !hasTopology {
+		klog.V(4).Infof("Node %q using CPU defaults", node.Name)
+		return &topology.InstanceTopology{
+			InstanceID:     node.Name,
+			DatacenterID:   DefaultCPUNetwork,   // cpu-network
+			SpineID:        DefaultCPUPartition, // cpu-partition
+			BlockID:        DefaultCPUPod,       // cpu-pod
+			DatacenterName: DefaultCPUNetwork,
+			SpineName:      DefaultCPUPartition,
+			BlockName:      DefaultCPUPod,
+			AcceleratorID:  "", // No IB for CPU
+		}
 	}
 
+	// GPU nodes: have all 3 IB labels
 	return &topology.InstanceTopology{
 		InstanceID:     node.Name,
-		DatacenterID:   partition,
-		SpineID:        podID,
-		BlockID:        "",  // Empty for 2-tier topology (partition -> pod -> nodes)
-		DatacenterName: partition,
-		SpineName:      "pod-" + podID,
-		BlockName:      "",
+		DatacenterID:   labels.NetworkID,                    // L1: crusoe.ai/ib.partition.networkId
+		SpineID:        labels.PartitionID,                  // L2: crusoe.ai/ib.partition.id
+		BlockID:        labels.PodID,                        // L3: crusoe.ai/pod.id
+		DatacenterName: "network-" + labels.NetworkID,       // Full UUID
+		SpineName:      "partition-" + labels.PartitionName, // Already has fallback from extractTopologyLabels
+		BlockName:      "pod-" + labels.PodID,               // Full UUID
+		AcceleratorID:  labels.PartitionID,                  // IB partition = high-speed domain
 	}
 }
 
